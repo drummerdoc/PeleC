@@ -39,7 +39,6 @@ using namespace MASA;
 
 bool PeleC::signalStopJob = false;
 int PeleC::verbose = 0;
-int PeleC::radius_grow = 1;
 amrex::BCRec PeleC::phys_bc;
 amrex::Real PeleC::frac_change = std::numeric_limits<amrex::Real>::max();
 int PeleC::Density = -1;
@@ -738,37 +737,7 @@ PeleC::~PeleC()
 void
 PeleC::buildMetrics()
 {
-  const int ngrd = static_cast<int>(grids.size());
-
-  radius.resize(ngrd);
-
   const amrex::Real* dx = geom.CellSize();
-
-  for (int i = 0; i < ngrd; i++) {
-    const amrex::Box& b = grids[i];
-    int ilo = b.smallEnd(0) - radius_grow;
-    int ihi = b.bigEnd(0) + radius_grow;
-    int len = ihi - ilo + 1;
-
-    radius[i].resize(len);
-
-    amrex::Real* rad = radius[i].dataPtr();
-
-    if (amrex::DefaultGeometry().IsCartesian()) {
-      for (int j = 0; j < len; j++) {
-        rad[j] = 1.0;
-      }
-    } else {
-      amrex::RealBox gridloc =
-        amrex::RealBox(grids[i], geom.CellSize(), geom.ProbLo());
-
-      const amrex::Real xlo = gridloc.lo(0) + (0.5 - radius_grow) * dx[0];
-
-      for (int j = 0; j < len; j++) {
-        rad[j] = xlo + j * dx[0];
-      }
-    }
-  }
 
   volume.clear();
   for (auto& a : area) {

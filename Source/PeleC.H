@@ -874,13 +874,11 @@ protected:
   amrex::MultiFab volume;
   amrex::MultiFab area[AMREX_SPACEDIM];
   amrex::MultiFab dLogArea[1];
-  amrex::Vector<amrex::Vector<amrex::Real>> radius;
 
   // Static data members.
 #include "pelec_params.H"
 
   static bool signalStopJob;
-  static int radius_grow;
   static int verbose;
   static amrex::BCRec phys_bc;
 
