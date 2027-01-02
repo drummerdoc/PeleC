@@ -7,6 +7,7 @@
 #include <AMReX_ParmParse.H>
 #include <AMReX_EBFArrayBox.H>
 #include <AMReX_EBFluxRegister.H>
+#include <AMReX_FluxRegister.H>
 #include <AMReX_EBCellFlag.H>
 #include <AMReX_MultiCutFab.H>
 
@@ -746,6 +747,28 @@ public:
 
   static bool eb_in_domain;
 
+  // Refluxing. With an embedded boundary the level owns an EBFluxRegister.
+  // Without one it owns a plain FluxRegister, which is cheaper to build at a
+  // regrid: its setup does no work over the boxes of the whole level. The
+  // plain register takes its coarse fluxes from crse_flux, which a coarse
+  // level accumulates over its advance and hands over in reflux(). Only the
+  // faces between a fine box and a coarse cell the fine level does not cover
+  // are accumulated; crse_flux_faces lists them for each local grid, and is
+  // rebuilt when the fine grids change.
+  static bool use_plain_flux_reg() { return !eb_in_domain; }
+  void define_flux_register();
+  void reset_flux_register_as_crse();
+  std::unique_ptr<amrex::FluxRegister> plain_flux_reg;
+  amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> crse_flux;
+  amrex::Array<amrex::Vector<amrex::Vector<amrex::Box>>, AMREX_SPACEDIM>
+    crse_flux_faces;
+  amrex::BoxArray crse_flux_fine_ba;
+  // The same faces seen from the fine level: for each local grid, the fine
+  // faces that lie on such a coarse face, with the side of the grid
+  amrex::Array<
+    amrex::Vector<amrex::Vector<std::pair<amrex::Orientation, amrex::Box>>>,
+    AMREX_SPACEDIM>
+    fine_flux_faces;
   std::unique_ptr<amrex::EBFluxRegister> flux_reg;
   amrex::EBFluxRegister& getFluxReg() const;
   amrex::EBFluxRegister& getFluxReg(int lev);

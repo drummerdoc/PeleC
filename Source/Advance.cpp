@@ -25,7 +25,7 @@ PeleC::advance(
   int finest_level = parent->finestLevel();
 
   if (level < finest_level && do_reflux) {
-    getFluxReg(level + 1).reset();
+    reset_flux_register_as_crse();
 
     if (!amrex::DefaultGeometry().IsCartesian()) {
       amrex::Abort("Flux registers not r-z compatible yet");

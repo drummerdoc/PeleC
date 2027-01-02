@@ -683,9 +683,7 @@ PeleC::PeleC(
   }
 
   if (do_reflux && level > 0) {
-    flux_reg = std::make_unique<amrex::EBFluxRegister>(
-      bl, papa.boxArray(level - 1), dm, papa.DistributionMap(level - 1),
-      level_geom, papa.Geom(level - 1), papa.refRatio(level - 1), level, NVAR);
+    define_flux_register();
 
     if (!amrex::DefaultGeometry().IsCartesian()) {
       // pres_reg.define(
@@ -1532,6 +1530,121 @@ PeleC::okToContinue()
 }
 
 void
+PeleC::define_flux_register()
+{
+  BL_PROFILE("PeleC::define_flux_register()");
+  const amrex::Amr& papa = *parent;
+  if (use_plain_flux_reg()) {
+    const amrex::IntVect& rr = papa.refRatio(level - 1);
+    plain_flux_reg =
+      std::make_unique<amrex::FluxRegister>(grids, dmap, rr, level, NVAR);
+
+    const amrex::BoxArray& cfba = plain_flux_reg->coarsenedBoxes();
+    const amrex::FabSet& fs =
+      (*plain_flux_reg)[amrex::Orientation(0, amrex::Orientation::low)];
+    amrex::BoxList uncovered;
+    for (auto& faces : fine_flux_faces) {
+      faces.clear();
+    }
+    for (amrex::FabSetIter fsi(fs); fsi.isValid(); ++fsi) {
+      const amrex::Box& cfb = cfba[fsi.index()];
+      for (int dir = 0; dir < AMREX_SPACEDIM; dir++) {
+        auto& faces = fine_flux_faces[dir];
+        if (fsi.LocalIndex() >= static_cast<int>(faces.size())) {
+          faces.resize(fsi.LocalIndex() + 1);
+        }
+        for (amrex::OrientationIter fi; fi.isValid(); ++fi) {
+          const amrex::Orientation face = fi();
+          if (face.coordDir() != dir) {
+            continue;
+          }
+          const amrex::Box outside = face.isLow()
+                                       ? amrex::adjCellLo(cfb, dir, 1)
+                                       : amrex::adjCellHi(cfb, dir, 1);
+          cfba.complementIn(uncovered, outside);
+          for (const auto& b : uncovered) {
+            amrex::Box fb =
+              face.isLow() ? amrex::bdryHi(b, dir) : amrex::bdryLo(b, dir);
+            fb.refine(rr);
+            faces[fsi.LocalIndex()].emplace_back(face, fb);
+          }
+        }
+      }
+    }
+  } else {
+    flux_reg = std::make_unique<amrex::EBFluxRegister>(
+      grids, papa.boxArray(level - 1), dmap, papa.DistributionMap(level - 1),
+      geom, papa.Geom(level - 1), papa.refRatio(level - 1), level, NVAR);
+  }
+}
+
+void
+PeleC::reset_flux_register_as_crse()
+{
+  if (!use_plain_flux_reg()) {
+    getFluxReg(level + 1).reset();
+    return;
+  }
+  const PeleC& fine_level = getLevel(level + 1);
+  fine_level.plain_flux_reg->setVal(0.0);
+
+  for (int dir = 0; dir < AMREX_SPACEDIM; dir++) {
+    if (crse_flux[dir].empty()) {
+      crse_flux[dir].define(
+        getEdgeBoxArray(dir), dmap, NVAR, 0, amrex::MFInfo(),
+        amrex::FArrayBoxFactory());
+      crse_flux[dir].setVal(0.0);
+    }
+  }
+
+  if (crse_flux_fine_ba != fine_level.boxArray()) {
+    crse_flux_fine_ba = fine_level.boxArray();
+    const amrex::BoxArray& cfba = fine_level.plain_flux_reg->coarsenedBoxes();
+    for (int dir = 0; dir < AMREX_SPACEDIM; dir++) {
+      // Faces of an earlier fine level may hold fluxes of an earlier step
+      crse_flux[dir].setVal(0.0);
+      crse_flux_faces[dir].assign(crse_flux[dir].local_size(), {});
+    }
+    std::vector<std::pair<int, amrex::Box>> isects;
+    amrex::BoxList uncovered;
+    for (amrex::MFIter mfi(crse_flux[0]); mfi.isValid(); ++mfi) {
+      const amrex::Box& vbx = grids[mfi.index()];
+      cfba.intersections(amrex::grow(vbx, 1), isects);
+      for (const auto& is : isects) {
+        const amrex::Box& cfb = cfba[is.first];
+        for (int dir = 0; dir < AMREX_SPACEDIM; dir++) {
+          const amrex::Box fvbx = amrex::surroundingNodes(vbx, dir);
+          for (int side = 0; side < 2; side++) {
+            // The coarse cells just outside this side of the fine box that
+            // the fine level does not cover, then the faces they share
+            const amrex::Box outside = (side == 0)
+                                         ? amrex::adjCellLo(cfb, dir, 1)
+                                         : amrex::adjCellHi(cfb, dir, 1);
+            cfba.complementIn(uncovered, outside);
+            for (const auto& b : uncovered) {
+              const amrex::Box fb =
+                ((side == 0) ? amrex::bdryHi(b, dir) : amrex::bdryLo(b, dir)) &
+                fvbx;
+              if (fb.ok()) {
+                crse_flux_faces[dir][mfi.LocalIndex()].push_back(fb);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (int dir = 0; dir < AMREX_SPACEDIM; dir++) {
+    for (amrex::MFIter mfi(crse_flux[dir]); mfi.isValid(); ++mfi) {
+      for (const auto& b : crse_flux_faces[dir][mfi.LocalIndex()]) {
+        crse_flux[dir][mfi].setVal<amrex::RunOn::Device>(0.0, b, 0, NVAR);
+      }
+    }
+  }
+}
+
+void
 PeleC::update_flux_registers(
   const amrex::Real dt,
   const amrex::MFIter& mfi,
@@ -1546,6 +1659,52 @@ PeleC::update_flux_registers(
   }
 
   if (!do_reflux) {
+    return;
+  }
+
+  if (use_plain_flux_reg()) {
+    // The fluxes are area weighted. The register holds the sum over fine
+    // faces of dt*F_fine minus dt*F_crse, and reflux() divides by the coarse
+    // cell volume. Each face belongs to one nodal tile box, so a tiled
+    // iterator adds it once.
+    const bool as_crse = level < parent->finestLevel();
+    const bool as_fine = level > 0;
+    for (int dir = 0; dir < AMREX_SPACEDIM; dir++) {
+      const amrex::Box& fbx = mfi.nodaltilebox(dir);
+      auto const& flx = flux[dir]->const_array();
+      if (as_crse) {
+        auto const& acc = crse_flux[dir].array(mfi);
+        for (const auto& b : crse_flux_faces[dir][mfi.LocalIndex()]) {
+          const amrex::Box bx = b & fbx;
+          if (bx.ok()) {
+            amrex::ParallelFor(
+              bx, NVAR,
+              [=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
+                acc(i, j, k, n) -= dt * flx(i, j, k, n);
+              });
+          }
+        }
+      }
+      if (as_fine) {
+        const amrex::Dim3 r = plain_flux_reg->refRatio().dim3();
+        for (const auto& ff : fine_flux_faces[dir][mfi.LocalIndex()]) {
+          const amrex::Box bx = ff.second & fbx;
+          if (!bx.ok()) {
+            continue;
+          }
+          auto const& rarr = (*plain_flux_reg)[ff.first][mfi.index()].array();
+          amrex::ParallelFor(
+            bx, NVAR,
+            [=] AMREX_GPU_DEVICE(int i, int j, int k, int n) noexcept {
+              const int ic = amrex::coarsen(i, r.x);
+              const int jc = amrex::coarsen(j, r.y);
+              const int kc = amrex::coarsen(k, r.z);
+              amrex::HostDevice::Atomic::Add(
+                &rarr(ic, jc, kc, n), dt * flx(i, j, k, n));
+            });
+        }
+      }
+    }
     return;
   }
 
@@ -1603,7 +1762,16 @@ PeleC::reflux()
   PeleC& fine_level = getLevel(level + 1);
   amrex::MultiFab& S_crse = get_new_data(State_Type);
   amrex::MultiFab& S_fine = fine_level.get_new_data(State_Type);
-  getFluxReg(level + 1).Reflux(S_crse, vfrac, S_fine, fine_level.vfrac);
+  if (use_plain_flux_reg()) {
+    amrex::FluxRegister& fr = *fine_level.plain_flux_reg;
+    for (int dir = 0; dir < AMREX_SPACEDIM; dir++) {
+      fr.CrseInit(
+        crse_flux[dir], dir, 0, 0, NVAR, 1.0, amrex::FluxRegister::ADD);
+    }
+    fr.Reflux(S_crse, 1.0, 0, 0, NVAR, geom);
+  } else {
+    getFluxReg(level + 1).Reflux(S_crse, vfrac, S_fine, fine_level.vfrac);
+  }
 
   if (!amrex::DefaultGeometry().IsCartesian() && eb_in_domain) {
     amrex::Abort("rz not yet compatible with EB");
